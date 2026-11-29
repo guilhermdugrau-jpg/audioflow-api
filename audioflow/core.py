@@ -272,6 +272,23 @@ class DownloadEngine:
         log.warning("loose match: selecionado %s", chosen["id"])
         return f"https://www.youtube.com/watch?v={chosen['id']}"
 
+    @staticmethod
+    def _cookies_look_valid(text: str) -> bool:
+        """Confere se o texto parece um cookies.txt Netscape de verdade.
+
+        O formato exige 7 campos separados por TAB. Placeholders como
+        ``youtube.com TRUE / FALSE 0 youtube_cookies_placeholder`` fazem o
+        yt-dlp abortar com "failed to load cookies" e derrubam TODAS as
+        variantes — melhor ignorar o cookie do que falhar o download.
+        """
+        for line in (text or "").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if len(line.split("\t")) >= 7:
+                return True
+        return False
+
     def _download_audio(self, video_url: str, dest_path: str) -> str | None:
         """Baixa o áudio do vídeo e transcode com ffmpeg.
 
@@ -320,13 +337,24 @@ class DownloadEngine:
         if cookies_text:
             import tempfile
 
-            with tempfile.NamedTemporaryFile(
-                mode="w", suffix=".txt", delete=False, encoding="utf-8"
-            ) as cf:
-                cf.write(cookies_text)
-                cookies_file = cf.name
+            if self._cookies_look_valid(cookies_text):
+                with tempfile.NamedTemporaryFile(
+                    mode="w", suffix=".txt", delete=False, encoding="utf-8"
+                ) as cf:
+                    cf.write(cookies_text)
+                    cookies_file = cf.name
+            else:
+                log.warning("YTDLP_COOKIES inválido (placeholder?); ignorando cookies")
         if cookies_file:
-            opts["cookiefile"] = cookies_file
+            try:
+                with open(cookies_file, encoding="utf-8", errors="ignore") as fh:
+                    valid_file = self._cookies_look_valid(fh.read())
+            except OSError:
+                valid_file = False
+            if valid_file:
+                opts["cookiefile"] = cookies_file
+            else:
+                log.warning("arquivo de cookies inválido (%s); ignorando", cookies_file)
 
         # PO Token Provider (bgutil) — opcional, só usa se estiver rodando
         pot_host = os.environ.get("POT_PROVIDER_HOST", "127.0.0.1")
