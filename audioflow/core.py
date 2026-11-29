@@ -198,46 +198,68 @@ class DownloadEngine:
         log.warning("busca no youtube retornou 0 resultados para %r (bot-block/região?)", query)
         return []
 
-    def _pick_video(
-        self, candidates: list[dict], track: TrackInfo
-    ) -> str | None:
-        """Escolhe o vídeo do YouTube que realmente corresponde à faixa."""
+    def _rank_videos(
+        self, candidates: list[dict], track: TrackInfo, limit: int = 3
+    ) -> list[str]:
+        """Ranqueia os vídeos do YouTube que correspondem à faixa.
+
+        Retorna até ``limit`` URLs. O chamador tenta uma por uma: se o
+        primeiro vídeo estiver indisponível/bloqueado, o próximo ainda pode
+        funcionar. Isso evita falhar a faixa inteira por causa de um único
+        resultado ruim da busca.
+        """
         expected_dur = (track.duration_ms or 0) / 1000 if track.duration_ms else None
 
         title_ok = [e for e in candidates if _title_matches(e.get("title"), track.title)]
         if not title_ok:
-            if self.loose_match:
-                return self._loose_pick(candidates, expected_dur)
-            return None
+            if not self.loose_match:
+                return []
+            picked = self._loose_pick(candidates, expected_dur)
+            return [picked] if picked else []
 
         pool = title_ok
+        artist_tokens: list[str] = []
         if track.artists:
             tokens = re.split(r"[,&]+|\s+(?:feat\.?|ft\.?)\s+", track.artists, flags=re.IGNORECASE)
-            norm_tokens = [t for t in (_normalize_title(t) for t in tokens) if t]
-            if norm_tokens:
+            artist_tokens = [t for t in (_normalize_title(t) for t in tokens) if t]
+            if artist_tokens:
                 artist_pool = [
                     e for e in title_ok
-                    if any(tok in _normalize_title(e.get("title") or "") for tok in norm_tokens)
+                    if any(tok in _normalize_title(e.get("title") or "") for tok in artist_tokens)
                 ]
                 pool = artist_pool if artist_pool else title_ok
                 if not artist_pool:
                     log.info("filtro de artista rejeitou todos (artists=%r)", track.artists)
 
-        if not pool:
-            if self.loose_match:
-                return self._loose_pick(title_ok, expected_dur)
-            return None
+        def rank(entry: dict) -> tuple[int, int, int]:
+            title_norm = _normalize_title(entry.get("title") or "")
+            artist_miss = 0 if any(tok in title_norm for tok in artist_tokens) else 1
+            duration = entry.get("duration")
+            if expected_dur and duration:
+                diff = int(abs(int(duration) - expected_dur))
+            else:
+                diff = 9999
+            official = 0 if re.search(r"\b(official|audio|topic|lyrics?)\b", title_norm) else 1
+            return (artist_miss, diff, official)
 
-        chosen = pool[0]
-        timed = [e for e in pool if e.get("duration")]
-        if timed:
-            chosen = min(timed, key=lambda e: abs(int(e["duration"]) - expected_dur))
-            off = abs(int(chosen["duration"]) - expected_dur)
-            if off > DURATION_TOLERANCE_WIDE_S:
-                log.info("candidato mais próximo divergiu %.0fs na duração; rejeitado", off)
-                return None
-        log.debug("selecionado youtube %s", chosen["id"])
-        return f"https://www.youtube.com/watch?v={chosen['id']}"
+        ranked = sorted(pool, key=rank)
+        urls: list[str] = []
+        for entry in ranked:
+            duration = entry.get("duration")
+            if expected_dur and duration:
+                if abs(int(duration) - expected_dur) > DURATION_TOLERANCE_WIDE_S:
+                    continue
+            urls.append(f"https://www.youtube.com/watch?v={entry['id']}")
+            if len(urls) >= limit:
+                break
+
+        if not urls and self.loose_match:
+            picked = self._loose_pick(pool or candidates, expected_dur)
+            if picked:
+                urls.append(picked)
+        if urls:
+            log.debug("candidatos youtube: %s", ", ".join(urls))
+        return urls
 
     def _loose_pick(self, candidates: list[dict], expected_dur: float | None) -> str | None:
         if not candidates:
@@ -263,7 +285,7 @@ class DownloadEngine:
         base, _ = os.path.splitext(dest_path)
 
         opts: dict = {
-            "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio[ext=mp4]/bestaudio/best",
+            "format": "bestaudio/best",
             "quiet": True,
             "no_warnings": True,
             "outtmpl": base + ".%(ext)s",
@@ -336,72 +358,55 @@ class DownloadEngine:
 
         expected = base + "." + fmt
 
-        # Base extractor args - po_token apenas se provider estiver disponível
-        base_extractor = {
-            "youtube": {
-                "player_skip": ["configs", "webpage"],
-                "skip": ["hls", "dash"],
-            }
-        }
+        # Base extractor args - po_token apenas se provider estiver disponível.
+        # NÃO use player_skip/skip: eles removem configs/formatos HLS/DASH e
+        # fazem o yt-dlp responder "No video formats found!" em IPs de datacenter.
+        base_extractor = {"youtube": {}}
         if pot_available:
             base_extractor["youtube"]["po_token"] = pot_url
 
-        # Ordem de player clients: os mais resistentes a bot detection PRIMEIRO
-        # mweb (mobile web) e tv (smart TV) funcionam melhor em IPs de datacenter
+        # Ordem de player clients validada em 2026-11: visionos, ios_producer
+        # e android são os que realmente entregam formatos de áudio sem cookie.
+        # Os demais ficam como fallback (tv/web costumam exigir PO token).
         player_clients = [
-            ["mweb"],                   # Mobile web - MAIS resistente
-            ["tv"],                     # Smart TV - muito resistente
-            ["web_embedded"],           # Embedded player - leve
-            ["android"],                # Android nativo
-            ["ios"],                    # iOS nativo
-            ["web"],                    # Web desktop - último recurso
-            ["android", "web"],         # Combos
-            ["ios", "web"],
-            ["tv", "web"],
-            ["android", "ios", "tv"],
+            ["visionos"],               # Melhor qualidade, sem PO token
+            ["ios_producer"],           # M4A, sem PO token
+            ["android"],                # M4A, sem PO token
+            ["android_vr"],             # Android VR
+            ["tv"],                     # Smart TV
+            ["web_embedded"],           # Embedded
+            ["web_safari"],             # Safari UA
+            ["mweb"],                   # Mobile web
+            ["ios"],                    # iOS
+            ["web"],                    # Web desktop
+            ["tv_simply"],              # TV simplificado
+            ["visionos", "ios_producer"],  # Combos
+            ["android", "android_vr"],
         ]
 
-        # Estratégias de extractor_args
-        extractor_strategies = []
+        # Variantes: cada estratégia de player + fallback sem extractor_args.
+        # O fallback sem args fica por último para não gastar tempo no client
+        # padrão (web), que é o mais bloqueado em servidores.
+        variants = []
         for pc in player_clients:
-            strat = {**base_extractor}
-            strat["youtube"]["player_client"] = pc
-            extractor_strategies.append(strat)
-
-        # Variantes: cada estratégia de player + fallback sem extractor_args
-        variants = [opts]
-        for strat in extractor_strategies:
+            strat = {**base_extractor, "youtube": {**base_extractor["youtube"], "player_client": pc}}
             variants.append({**opts, "extractor_args": strat})
+        variants.append(opts)
 
-        # Geo-bypass: tenta diferentes países
+        # Geo-bypass: tenta diferentes países com o client tv (sem PO token)
         for country in ["US", "BR", "DE"]:
             variants.append({
                 **opts,
-                "extractor_args": {"youtube": {"player_client": ["mweb"]}},
+                "extractor_args": {"youtube": {"player_client": ["tv"]}},
                 "geo_bypass": True,
                 "geo_bypass_country": country,
             })
 
-        # Estratégias combinadas: mweb + geo-bypass
-        for country in ["US", "BR"]:
-            variants.append({
-                **opts,
-                "extractor_args": {"youtube": {"player_client": ["mweb"]}},
-                "geo_bypass": True,
-                "geo_bypass_country": country,
-            })
-
-        # Fallback: formato mais flexível (ignora erros de formato)
+        # Fallback: qualquer formato de áudio (o postprocessor converte depois)
         fallback_opts = {**opts}
-        fallback_opts["format"] = "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio[ext=mp4]/bestaudio"
+        fallback_opts["format"] = "bestaudio/best"
         fallback_opts["ignore_no_formats_error"] = True
         variants.append(fallback_opts)
-
-        # Fallback final: qualquer formato de áudio
-        fallback_opts2 = {**opts}
-        fallback_opts2["format"] = "bestaudio/best"
-        fallback_opts2["ignore_no_formats_error"] = True
-        variants.append(fallback_opts2)
 
         def _produced() -> str | None:
             if ffmpeg:
@@ -429,6 +434,17 @@ class DownloadEngine:
         return None
 
     # --- faixa única -------------------------------------------------------
+
+    @staticmethod
+    def _clean_partial(path: str) -> None:
+        """Remove restos de tentativas anteriores (.part/.ytdl/.temp)."""
+        base, _ = os.path.splitext(path)
+        for name in glob.glob(base + ".*"):
+            if name.endswith((".part", ".ytdl", ".temp")) or ".frag" in name:
+                try:
+                    os.remove(name)
+                except OSError:
+                    pass
 
     def _download_one(
         self, track: TrackInfo, folder: str, track_num: int, default_cover: str | None = None
@@ -463,11 +479,19 @@ class DownloadEngine:
         candidates = self._search_candidates(query)
         if not candidates:
             return ("fail", "não encontrado no YouTube (bot-block/região?)")
-        video = self._pick_video(candidates, track)
-        if not video:
+        videos = self._rank_videos(candidates, track)
+        if not videos:
             return ("fail", "nenhuma correspondência confiável no YouTube")
 
-        produced = self._download_audio(video, path)
+        produced = None
+        for video in videos:
+            if self.cancelled:
+                return ("fail", "cancelado")
+            self._clean_partial(path)
+            produced = self._download_audio(video, path)
+            if produced:
+                break
+            log.warning("vídeo %s falhou; tentando próximo candidato", video)
         if not produced:
             return ("fail", "sem áudio jogável para esta faixa")
 
