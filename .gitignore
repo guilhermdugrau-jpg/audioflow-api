@@ -1,5 +1,7 @@
 __pycache__/
 *.pyc
+.env
+*.env
 .venv/
 .venv-web/
 bin/ffmpeg.exe

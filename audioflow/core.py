@@ -123,6 +123,7 @@ class DownloadEngine:
         max_workers: int | None = None,
         session: requests.Session | None = None,
         watermark: dict | None = None,
+        limit: int | None = None,
     ) -> None:
         self.audio_format = audio_format if audio_format in FORMATS else "mp3"
         self.audio_quality = audio_quality if audio_quality in QUALITIES else "192"
@@ -138,6 +139,7 @@ class DownloadEngine:
         self._failed: list[str] = []
         self._lock = threading.Lock()
         self.watermark = watermark or {}
+        self.limit = max(1, int(limit)) if limit else None
 
     # --- cancelamento ------------------------------------------------------
 
@@ -553,6 +555,7 @@ class DownloadEngine:
                 effects=wm.get("effects") or [],
                 repeat_every=float(wm.get("repeat_every") or 0.0),
                 repeat_count=int(wm.get("repeat_count") or 0),
+                positions=wm.get("positions") or [wm.get("position") or "middle"],
             )
             if not ok:
                 log.warning("assinatura de áudio não aplicada em %s", os.path.basename(path))
@@ -717,6 +720,8 @@ class DownloadEngine:
             if self.cancelled:
                 break
             tracks.append(track)
+            if self.limit and len(tracks) >= self.limit:
+                break
 
         return self._run_tracks(tracks, meta, folder, resume_count)
 
@@ -735,6 +740,8 @@ class DownloadEngine:
         """
         self._reset()
         os.makedirs(out_dir, exist_ok=True)
+        if self.limit:
+            tracks = tracks[:self.limit]
         if not tracks:
             if self.cb.on_finish:
                 self.cb.on_finish(0, 0, 0)

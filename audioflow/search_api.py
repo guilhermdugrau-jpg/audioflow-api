@@ -111,11 +111,14 @@ class _Client:
     def _get(self, path: str, params: dict | None = None) -> dict:
         url = API + path
         last: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(5):
             try:
                 resp = self._session.get(url, params=params, timeout=_TIMEOUT)
-                if resp.status_code == 429:
-                    time.sleep(1.2 * (attempt + 1))
+                if resp.status_code in (429, 403):
+                    wait = 2.0 * (attempt + 1) + (attempt * 0.5)
+                    log.warning("Deezer %s na tentativa %d/%d, aguardando %.1fs",
+                               resp.status_code, attempt + 1, 5, wait)
+                    time.sleep(wait)
                     continue
                 resp.raise_for_status()
                 data = resp.json()
@@ -128,9 +131,9 @@ class _Client:
                 raise
             except Exception as exc:  # noqa: BLE001
                 last = exc
-                if attempt < 2:
-                    time.sleep(0.6 * (attempt + 1))
-        raise SearchError(f"catálogo indisponível: {last}") from last
+                if attempt < 4:
+                    time.sleep(1.0 * (attempt + 1))
+        raise SearchError(f"catálogo indisponível após 5 tentativas: {last}") from last
 
     def cached(self, key: tuple, factory):
         now = time.time()

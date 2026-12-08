@@ -22,12 +22,15 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import tempfile
 import threading
 import time
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
+
+import yt_dlp
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -43,6 +46,8 @@ from .engine import (
     SID_RE,
     Manager,
     WebApi,
+    MAX_TRACKS,
+    CONVERT,
 )
 from audioflow.watermark import (
     DEFAULT_VOICE,
@@ -51,6 +56,29 @@ from audioflow.watermark import (
     render_voice_preview,
 )
 from audioflow import search_api
+from audioflow.auth import (
+    AuthError,
+    DB_PATH,
+    register,
+    login,
+    verify,
+    resend,
+    me,
+    email_configured,
+    email_provider,
+    init_db,
+    request_password_reset,
+    verify_reset_code,
+    reset_password,
+)
+from audioflow.flow import (
+    MAX_QUANTITY,
+    describe,
+    interpret,
+    normalize_plan,
+    reset_context,
+    settings_from_plan,
+)
 
 log = logging.getLogger("audioflow.api")
 
@@ -90,8 +118,9 @@ def _allow_search(ip: str) -> bool:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     DATA_ROOT.mkdir(parents=True, exist_ok=True)
+    init_db()
     manager.start_cleanup()
-    log.info("AudioFlow API pronta (data=%s)", DATA_ROOT)
+    log.info("AudioFlow API pronta (data=%s, db=%s)", DATA_ROOT, DB_PATH)
     yield
 
 
@@ -120,6 +149,51 @@ class CallRequest(BaseModel):
     args: list = Field(default_factory=list)
 
 
+class AuthRegisterRequest(BaseModel):
+    email: str
+    password: str
+    name: str = ""
+
+
+class AuthLoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class AuthVerifyRequest(BaseModel):
+    email: str
+    code: str
+    purpose: str = "login"
+
+
+class AuthResendRequest(BaseModel):
+    email: str
+
+
+class PasswordResetRequest(BaseModel):
+    email: str
+
+
+class PasswordResetVerifyRequest(BaseModel):
+    email: str
+    code: str
+
+
+class PasswordResetConfirmRequest(BaseModel):
+    reset_token: str
+    new_password: str
+
+
+class FlowRequest(BaseModel):
+    text: str = ""
+    reset: bool = False
+
+
+class FlowStartRequest(BaseModel):
+    playlist_uri: str
+    plan: dict | None = None
+
+
 def _client_ip(request: Request) -> str:
     forwarded = request.headers.get("x-forwarded-for")
     if forwarded:
@@ -145,6 +219,29 @@ def _check_auth(request: Request, token: str | None = None) -> None:
     if token and secrets.compare_digest(token, API_TOKEN):
         return
     raise HTTPException(status_code=401, detail="unauthorized")
+
+
+def _check_auth_optional(request: Request) -> bool:
+    """Retorna True se há token de usuário válido (JWT), False caso contrário."""
+    auth = request.headers.get("authorization", "")
+    if auth.startswith("Bearer "):
+        token = auth[7:]
+        # Tenta parsear como JWT do usuário
+        from audioflow.auth import parse_token
+        if parse_token(token):
+            return True
+        # Fallback: verifica se é o API_TOKEN (server-to-server)
+        if secrets.compare_digest(token, API_TOKEN):
+            return True
+    # Também verifica query param token
+    token = request.query_params.get("token")
+    if token:
+        from audioflow.auth import parse_token
+        if parse_token(token):
+            return True
+        if secrets.compare_digest(token, API_TOKEN):
+            return True
+    return False
 
 
 def _session(request: Request, header: str | None):
@@ -221,7 +318,7 @@ def call(
             {"ok": False, "error": f"método {method!r} indisponível"},
             status_code=404,
         )
-    api = WebApi(manager, session, _client_ip(request))
+    api = WebApi(manager, session, _client_ip(request), _check_auth_optional(request))
     try:
         result = getattr(api, method)(*payload.args)
     except Exception as exc:  # noqa: BLE001
@@ -310,6 +407,243 @@ def download_zip(sid: str, job: str, request: Request, token: str | None = None)
     except Exception:
         Path(tmp.name).unlink(missing_ok=True)
         raise
+
+
+# --- endpoints de autenticação ---------------------------------------------
+
+@app.post("/api/auth/register")
+def auth_register(payload: AuthRegisterRequest):
+    """Registra um novo usuário com e-mail + senha."""
+    try:
+        return register(payload.email, payload.password, payload.name)
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc))
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: AuthLoginRequest):
+    """Login com e-mail + senha (pode exigir OTP)."""
+    try:
+        return login(payload.email, payload.password)
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc))
+
+
+@app.post("/api/auth/verify")
+def auth_verify(payload: AuthVerifyRequest):
+    """Verifica o código OTP e devolve token JWT."""
+    try:
+        return verify(payload.email, payload.code, payload.purpose)
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc))
+
+
+@app.post("/api/auth/resend")
+def auth_resend(payload: AuthResendRequest):
+    """Reenvia código OTP para e-mail."""
+    try:
+        return resend(payload.email)
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc))
+
+
+@app.post("/api/auth/password/reset")
+def auth_password_reset_request(payload: PasswordResetRequest):
+    """Solicita código para redefinição de senha."""
+    try:
+        return request_password_reset(payload.email)
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc))
+
+
+@app.post("/api/auth/password/verify")
+def auth_password_reset_verify(payload: PasswordResetVerifyRequest):
+    """Verifica o código de reset e retorna token para nova senha."""
+    try:
+        return verify_reset_code(payload.email, payload.code)
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc))
+
+
+@app.post("/api/auth/password/confirm")
+def auth_password_reset_confirm(payload: PasswordResetConfirmRequest):
+    """Confirma a nova senha usando o token de reset."""
+    try:
+        return reset_password(payload.reset_token, payload.new_password)
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc))
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request, token: str):
+    """Retorna dados do usuário logado (token no body)."""
+    try:
+        return me(token)
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc))
+
+
+# --- endpoint Flow (assistente de comandos) ---------------------------------
+
+def _flow_live(session) -> dict:
+    """Resumo do job atual para o Flow responder “como está?”."""
+    total = session.total or 0
+    done = session.done or 0
+    percent = 0
+    if total > 0:
+        percent = min(100, round(done * 100 / total))
+    return {
+        "busy": session.busy,
+        "done": done,
+        "total": total,
+        "percent": percent,
+        "name": session.job_name,
+        "files": len(session.files or []),
+    }
+
+
+def _flow_start_reply(plan: dict, candidate: dict) -> str:
+    title = candidate.get("title") or "sua playlist"
+    return (
+        f"Fechado! {describe(plan)}. Baixando agora “{title}”. "
+        "Acompanhe o progresso na fila do site."
+    )
+
+
+@app.post("/api/flow")
+def flow_assistant(
+    request: Request,
+    payload: FlowRequest,
+    x_audioflow_session: str | None = Header(default=None),
+):
+    """Conversa com o Flow: entende o pedido, mantém contexto e executa."""
+    try:
+        session = manager.session(_sid(request, x_audioflow_session))
+    except ValueError as exc:
+        detail = str(exc)
+        status = 429 if "ocupado" in detail else 400
+        raise HTTPException(status_code=status, detail=detail) from exc
+
+    if payload.reset:
+        reset_context(session.flow_context)
+
+    result = interpret(
+        payload.text,
+        session.flow_context,
+        live=_flow_live(session),
+    )
+
+    action = result.get("action") or {}
+    if action.get("type") == "start":
+        chosen = None
+        for candidate in result.get("candidates") or []:
+            if candidate.get("uri") == action.get("playlist_uri"):
+                chosen = candidate
+                break
+        if chosen is None and result.get("candidates"):
+            chosen = result["candidates"][0]
+
+        if not chosen or not chosen.get("uri"):
+            result["reply"] = "Escolha uma das playlists exibidas antes de baixar."
+            result["action"] = None
+            result["can_start"] = False
+        else:
+            plan = normalize_plan(result.get("plan"))
+            try:
+                job_id = manager.start(
+                    session,
+                    chosen["uri"],
+                    settings_from_plan(plan),
+                    _client_ip(request),
+                    _check_auth_optional(request),
+                )
+            except Exception as exc:  # noqa: BLE001
+                result["reply"] = f"Não consegui iniciar “{chosen.get('title')}”: {exc}"
+                result["action"] = None
+                result["started"] = False
+            else:
+                result["started"] = True
+                result["job_id"] = job_id
+                result["plan"] = plan
+                result["reply"] = _flow_start_reply(plan, chosen)
+                result["action"] = None
+
+    elif action.get("type") == "cancel":
+        if session.busy:
+            session.cancelled = True
+            if session.engine is not None:
+                session.engine.cancel()
+            session.emit({"type": "progress", "percent": 0, "label": "Cancelando…"})
+            result["cancelled"] = True
+        else:
+            result["reply"] = "Não há download em andamento para cancelar."
+            result["cancelled"] = False
+        result["action"] = None
+
+    return {
+        "ok": True,
+        "description": describe(result.get("plan")),
+        **result,
+    }
+
+
+@app.post("/api/flow/start")
+def flow_start(
+    request: Request,
+    payload: FlowStartRequest,
+    x_audioflow_session: str | None = Header(default=None),
+):
+    """Inicia o download da playlist escolhida com o plano real do Flow."""
+    try:
+        session = manager.session(_sid(request, x_audioflow_session))
+    except ValueError as exc:
+        detail = str(exc)
+        status = 429 if "ocupado" in detail else 400
+        raise HTTPException(status_code=status, detail=detail) from exc
+
+    plan = normalize_plan(payload.plan)
+    try:
+        job_id = manager.start(
+            session,
+            payload.playlist_uri,
+            settings_from_plan(plan),
+            _client_ip(request),
+            _check_auth_optional(request),
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "plan": plan,
+        "quantity": plan["quantity"],
+        "format": plan["format"],
+        "quality": plan["quality"],
+        "watermark": plan["watermark"],
+    }
+
+
+# --- endpoint de status do serviço ------------------------------------------
+
+@app.get("/api/status")
+def status():
+    """Status do serviço, incluindo autenticação e Flow."""
+    return {
+        "ok": True,
+        "build_version": os.environ.get("BUILD_VERSION", ""),
+        "auth_enabled": email_configured(),
+        "email_provider": email_provider(),
+        "flow_enabled": True,
+        "max_tracks": MAX_TRACKS,
+        "max_quantity": MAX_QUANTITY,
+        "convert_enabled": CONVERT,
+        "ffmpeg_enabled": os.environ.get("AUDIOFLOW_DISABLE_FFMPEG") != "1",
+        "ffmpeg_found": shutil.which("ffmpeg") is not None,
+        "ytdlp_version": getattr(getattr(yt_dlp, "version", None), "__version__", ""),
+        "db_path": str(DB_PATH),
+        "stats": manager.stats(),
+    }
 
 
 # Frontend local (no Render o site fica no Cloudflare Pages).

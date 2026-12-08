@@ -43,6 +43,9 @@ JOBS_PER_HOUR = int(os.environ.get("AUDIOFLOW_JOBS_PER_HOUR", "5"))
 MAX_CONCURRENT = max(1, int(os.environ.get("AUDIOFLOW_MAX_CONCURRENT", "1")))
 MAX_SESSIONS = max(10, int(os.environ.get("AUDIOFLOW_MAX_SESSIONS", "500")))
 
+# Downloads grátis sem login: 1 por IP/sessão
+FREE_DOWNLOADS_ALLOWED = int(os.environ.get("AUDIOFLOW_FREE_DOWNLOADS", "1"))
+
 # Conversão no servidor: ligue para permitir MP3/FLAC/WAV (exige ffmpeg na imagem).
 # Fica desligada por padrão para não gastar CPU/RAM em hospedagem gratuita.
 CONVERT = os.environ.get("AUDIOFLOW_ENABLE_CONVERT", "0") == "1"
@@ -57,6 +60,8 @@ def _ffmpeg_available() -> bool:
 def _encode(src: Path, fmt: str, quality: str, sample_rate: str) -> Path:
     """Transcodifica ``src`` para ``fmt`` com ffmpeg. Devolve o novo caminho."""
     dest = src.with_suffix("." + fmt)
+    if dest == src:
+        return src
     bitrate = quality if fmt in ("mp3", "m4a", "opus") else None
     cmd = [_FFMPEG, "-y", "-loglevel", "error", "-i", str(src)]
     if fmt == "mp3":
@@ -116,6 +121,9 @@ class Session:
     cancelled: bool = False
     finished_at: float | None = None
     job_name: str | None = None
+    job_limit: int | None = None
+    # Contexto da conversa com o Flow (plano, playlists, seleção).
+    flow_context: dict = field(default_factory=dict)
 
     @property
     def busy(self) -> bool:
@@ -145,6 +153,7 @@ class Session:
         self.started = 0
         self.done = 0
         self.cancelled = False
+        self.job_limit = None
         # Marca "recém-criado" até a thread começar; evita que a limpeza
         # apague a sessão na janela entre reset_job e thread.start().
         self.finished_at = time.time()
@@ -161,6 +170,8 @@ class Manager:
         self._jobs_active = 0
         self._rate: dict[str, list[float]] = {}
         self._rate_lock = threading.Lock()
+        self._free_downloads: dict[str, int] = {}  # IP -> count de downloads grátis usados
+        self._free_lock = threading.Lock()
         self._cleanup_started = False
 
     # --- sessões -----------------------------------------------------------
@@ -211,9 +222,23 @@ class Manager:
             self._rate[ip] = hits
             return True
 
+    def check_free_download(self, ip: str, has_auth: bool) -> tuple[bool, str | None]:
+        """Verifica se pode baixar grátis. Retorna (pode_baixar, erro_se_nao)."""
+        if has_auth:
+            return True, None  # logado sempre pode
+        with self._free_lock:
+            used = self._free_downloads.get(ip, 0)
+            if used >= FREE_DOWNLOADS_ALLOWED:
+                return False, (
+                    "Você usou seu download grátis. "
+                    "Faça login ou crie uma conta para continuar baixando."
+                )
+            self._free_downloads[ip] = used + 1
+            return True, None
+
     # --- download ----------------------------------------------------------
 
-    def start(self, session: Session, url: str, settings: dict, ip: str) -> str:
+    def start(self, session: Session, url: str, settings: dict, ip: str, has_auth: bool = False) -> str:
         # valida o link antes de enfileirar (erro rápido para o usuário)
         deezer = search_api.is_deezer_uri(url)
         if deezer:
@@ -232,6 +257,16 @@ class Manager:
         if sr not in SAMPLE_RATES:
             sr = "auto"
 
+        # Limite de faixas do Flow (ex.: pediu 20 de uma playlist de 100).
+        limit = settings.get("limit")
+        if limit:
+            try:
+                limit = max(1, min(MAX_TRACKS, int(limit)))
+            except (TypeError, ValueError):
+                limit = None
+        else:
+            limit = None
+
         with session.start_lock:
             if session.busy:
                 raise RuntimeError("Já existe um download em andamento nesta sessão.")
@@ -242,6 +277,11 @@ class Manager:
                     else f"Limite de {JOBS_PER_HOUR} downloads por hora. Tente novamente mais tarde."
                 )
                 raise RuntimeError(msg)
+
+            # Verifica download grátis
+            can_download, err_msg = self.check_free_download(ip, has_auth)
+            if not can_download:
+                raise RuntimeError(err_msg)
 
             with self._jobs_lock:
                 if self._jobs_active >= MAX_QUEUE:
@@ -258,6 +298,7 @@ class Manager:
                 session.job_format = fmt
                 session.job_quality = qual
                 session.job_sample_rate = sr
+                session.job_limit = limit
 
                 engine = DownloadEngine(
                     audio_format=fmt,
@@ -266,6 +307,7 @@ class Manager:
                     include_track_number=bool(settings.get("tracknum")),
                     max_workers=1,
                     watermark=settings.get("watermark") or {},
+                    limit=limit,
                 )
                 session.engine = engine
                 self._wire(session, engine)
@@ -323,10 +365,16 @@ class Manager:
                 "cover": track.cover_url,
             })
 
+        def _needs_convert(entry: dict | None) -> bool:
+            if not entry or not _ffmpeg_available():
+                return False
+            suffix = Path(entry.get("path", "")).suffix.lower().lstrip(".")
+            return suffix != s.job_format
+
         def on_done(track, path) -> None:
             s.done += 1
             entry = self._file_entry(s, path)
-            if entry and _ffmpeg_available() and s.job_format != "m4a":
+            if _needs_convert(entry):
                 s.emit({
                     "type": "progress",
                     "percent": _percent(s),
@@ -352,7 +400,7 @@ class Manager:
         def on_skip(track, path) -> None:
             s.done += 1
             entry = self._file_entry(s, path)
-            if entry and _ffmpeg_available() and s.job_format != "m4a":
+            if _needs_convert(entry):
                 entry = self._convert_entry(entry, s)
             self._add_file(s, entry)
             s.emit({
@@ -397,7 +445,9 @@ class Manager:
             resolved = None
             if search_api.is_deezer_uri(url):
                 meta = search_api.resolve_meta(url)
-                if meta.track_count and meta.track_count > MAX_TRACKS:
+                # O Flow pode pedir só uma parte de uma playlist grande
+                # (ex.: 20 de 100). Nesse caso o limite do site não bloqueia.
+                if not s.job_limit and meta.track_count and meta.track_count > MAX_TRACKS:
                     s.emit({
                         "type": "error",
                         "message": (
@@ -406,7 +456,11 @@ class Manager:
                         ),
                     })
                     return
-                resolved = search_api.resolve(url, max_tracks=MAX_TRACKS)
+                resolved = search_api.resolve(
+                    url, max_tracks=s.job_limit or MAX_TRACKS
+                )
+                if s.job_limit:
+                    resolved.tracks = resolved.tracks[:s.job_limit]
                 s.total = len(resolved.tracks)
                 s.emit({
                     "type": "meta",
@@ -425,14 +479,16 @@ class Manager:
                         meta = SpotifyClient().get_collection_metadata(item_id, kind)
                         s.meta_cache[url] = meta
                     s.total = meta.track_count or None
+                    if s.job_limit and s.total:
+                        s.total = min(s.total, s.job_limit)
                     s.emit({
                         "type": "meta",
                         "kind": kind,
                         "name": meta.name or "Coleção",
-                        "total": meta.track_count or 0,
+                        "total": s.total or 0,
                         "cover": meta.cover_url,
                     })
-                    if s.total and s.total > MAX_TRACKS:
+                    if s.total and s.total > MAX_TRACKS and not s.job_limit:
                         s.emit({
                             "type": "error",
                             "message": (
@@ -621,10 +677,11 @@ class Manager:
 class WebApi:
     """Métodos chamados pelo frontend via ``POST /api/call``."""
 
-    def __init__(self, manager: Manager, session: Session, ip: str) -> None:
+    def __init__(self, manager: Manager, session: Session, ip: str, has_auth: bool = False) -> None:
         self.manager = manager
         self.session = session
         self.ip = ip
+        self.has_auth = has_auth
 
     def get_config(self) -> dict:
         return {
@@ -680,7 +737,7 @@ class WebApi:
         }
 
     def download(self, url: str, settings: dict | None = None) -> str:
-        self.manager.start(self.session, url, settings or {}, self.ip)
+        self.manager.start(self.session, url, settings or {}, self.ip, self.has_auth)
         return "ok"
 
     def cancel(self) -> None:

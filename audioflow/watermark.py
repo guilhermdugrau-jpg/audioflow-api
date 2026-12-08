@@ -33,12 +33,14 @@ VOICE_PRESETS: dict[str, tuple[str, str, str]] = {
     "deep": ("en-US-ChristopherNeural", "-25Hz", "-8%"),
     "ultra": ("en-US-ChristopherNeural", "-45Hz", "-12%"),
     "pt": ("en-US-AndrewMultilingualNeural", "-30Hz", "-8%"),
+    "female": ("pt-BR-ThalitaNeural", "-10Hz", "-5%"),
 }
 DEFAULT_VOICE = "deep"
 VOICE_LABELS = {
     "deep": "Grave (recomendado)",
     "ultra": "Muito grave",
     "pt": "Português (grave)",
+    "female": "Feminina (português)",
 }
 
 # Filtros ffmpeg por efeito (aplicados na voz, antes de misturar).
@@ -470,10 +472,12 @@ def apply_watermark(
     effects: list[str] | None = None,
     repeat_every: float = 0.0,
     repeat_count: int = 0,
+    positions: list[str] | None = None,
 ) -> bool:
     """Mistura a assinatura de voz na música (in-place).
     - position: "start", "middle", "end" (usado se repeat_every=0)
-    - repeat_every: intervalo em segundos entre repetições (0 = apenas uma vez na position)
+    - positions: várias posições na mesma faixa (ex.: meio e fim)
+    - repeat_every: intervalo em segundos entre repetições (0 = só nas posições)
     - repeat_count: máximo de repetições (0 = ilimitado até o fim da música)
     """
     ffmpeg = _ffmpeg_cmd("ffmpeg")
@@ -503,11 +507,21 @@ def apply_watermark(
     voice_base_filter = f"[1:a]{chain}," if chain else "[1:a]"
     voice_base_filter += f"volume={gain:.1f}dB"
 
+    # Normaliza as posições pedidas (ex.: ["middle", "end"]).
+    wanted = positions if isinstance(positions, list) and positions else [position]
+    clean_positions: list[str] = []
+    for pos in wanted:
+        pos = str(pos or "").lower()
+        if pos in ("start", "middle", "end") and pos not in clean_positions:
+            clean_positions.append(pos)
+    if not clean_positions:
+        clean_positions = ["middle"]
+
     # Calcula os delays em ms
-    delays = []
+    delays: list[int] = []
     if repeat_every > 0:
-        # primeira ocorrência na position pedida
-        first_delay = _delay_ms(position, music_ms, voice_ms)
+        # primeira ocorrência na primeira posição pedida
+        first_delay = _delay_ms(clean_positions[0], music_ms, voice_ms)
         delays.append(first_delay)
         # repetições subsequentes
         max_repeats = repeat_count if repeat_count > 0 else int(music_s / repeat_every) + 2
@@ -518,7 +532,10 @@ def apply_watermark(
             else:
                 break
     else:
-        delays.append(_delay_ms(position, music_ms, voice_ms))
+        for pos in clean_positions:
+            delay = _delay_ms(pos, music_ms, voice_ms)
+            if delay not in delays:
+                delays.append(delay)
 
     # Monta o filter_complex com múltiplas vozes atrasadas
     voice_filters = []
@@ -552,8 +569,8 @@ def apply_watermark(
         if not os.path.exists(tmp):
             return False
         os.replace(tmp, music_path)
-        log.info("assinatura aplicada em %s (posição=%s, repeat_every=%.1fs, count=%d, volume=%.2f)",
-                 os.path.basename(music_path), position, repeat_every, len(delays), vol)
+        log.info("assinatura aplicada em %s (posições=%s, repeat_every=%.1fs, count=%d, volume=%.2f)",
+                 os.path.basename(music_path), ",".join(clean_positions), repeat_every, len(delays), vol)
         return True
     except Exception:
         log.exception("falha ao aplicar a assinatura")
