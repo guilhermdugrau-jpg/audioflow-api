@@ -1,9 +1,10 @@
 """Motor de download do AudioFlow.
 
 Mecânica: metadados vêm do Spotify (spotify_api.py), o áudio é localizado
-no YouTube via yt-dlp com correspondência estrita (título + artista +
-duração, para não baixar remix/versão errada), transcode para o formato
-escolhido com FFmpeg e grava tags + capa com Mutagen.
+no SoundCloud e no Audius (fontes que liberam stream completo sem login)
+e, por último, no YouTube via yt-dlp. A correspondência é estrita (título +
+artista + duração, para não baixar remix/versão errada), com transcode para
+o formato escolhido via FFmpeg e tags + capa com Mutagen.
 
 Sem dependência de GUI: o motor emite eventos por callbacks, então tanto a
 interface Tkinter quanto a CLI consomem exatamente a mesma lógica.
@@ -43,6 +44,11 @@ MANIFEST_FILENAME = ".audioflow-manifest.jsonl"
 # áudio; e o limite largo para título certo mas duração muito divergente.
 DURATION_TOLERANCE_S = 7
 DURATION_TOLERANCE_WIDE_S = 30
+
+# Audius: catálogo descentralizado com stream completo e sem autenticação.
+# É a primeira alternativa quando o YouTube bloqueia o IP do servidor.
+AUDIUS_API = "https://api.audius.co/v1"
+AUDIUS_APP = "AudioFlow"
 
 
 class _YtdlpLog:
@@ -274,6 +280,157 @@ class DownloadEngine:
         log.warning("loose match: selecionado %s", chosen["id"])
         return f"https://www.youtube.com/watch?v={chosen['id']}"
 
+    # --- fontes alternativas (sem login e sem proxy) ----------------------
+
+    def _search_soundcloud(self, track: TrackInfo) -> list[dict]:
+        """Busca no SoundCloud via yt-dlp (scsearch), sem cookies."""
+        query = f"scsearch8:{track.title} {track.artists}".strip()
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "extract_flat": True,
+            "ignoreerrors": True,
+            "retries": 3,
+            "socket_timeout": 15,
+        }
+        try:
+            with YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(query, download=False)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("busca no SoundCloud falhou: %s", str(exc)[:200])
+            return []
+        entries: list[dict] = []
+        for entry in (info or {}).get("entries", []):
+            if not entry:
+                continue
+            entry = dict(entry)
+            url = entry.get("webpage_url") or entry.get("url")
+            if not url:
+                continue
+            entry["webpage_url"] = url
+            entries.append(entry)
+        log.info(
+            "SoundCloud: %d candidatos para %s - %s",
+            len(entries), track.title, track.artists,
+        )
+        return entries
+
+    def _search_audius(self, track: TrackInfo) -> list[dict]:
+        """Busca no catálogo público do Audius (stream completo, sem chave)."""
+        query = f"{track.title} {track.artists}".strip()
+        try:
+            resp = requests.get(
+                f"{AUDIUS_API}/tracks/search",
+                params={"query": query, "app_name": AUDIUS_APP, "limit": 10},
+                timeout=20,
+            )
+            resp.raise_for_status()
+            data = (resp.json() or {}).get("data") or []
+        except Exception as exc:  # noqa: BLE001
+            log.warning("busca no Audius falhou: %s", str(exc)[:200])
+            return []
+        entries: list[dict] = []
+        for item in data:
+            track_id = item.get("id")
+            if not track_id:
+                continue
+            entries.append({
+                "id": track_id,
+                "title": item.get("title") or "",
+                "duration": item.get("duration"),
+                "uploader": (item.get("user") or {}).get("name") or "",
+                "webpage_url": (
+                    f"{AUDIUS_API}/tracks/{track_id}/stream"
+                    f"?app_name={AUDIUS_APP}"
+                ),
+            })
+        log.info(
+            "Audius: %d candidatos para %s - %s",
+            len(entries), track.title, track.artists,
+        )
+        return entries
+
+    def _rank_alternatives(
+        self, candidates: list[dict], track: TrackInfo, limit: int = 2
+    ) -> list[str]:
+        """Ranqueia resultados de SoundCloud/Audius por título, artista e duração.
+
+        As fontes alternativas costumam ter versões ao vivo/covers com o mesmo
+        título; o filtro de artista + duração evita entregar a faixa errada.
+        """
+        expected_dur = (track.duration_ms or 0) / 1000 if track.duration_ms else None
+        title_ok = [e for e in candidates if _title_matches(e.get("title"), track.title)]
+        if not title_ok:
+            return []
+
+        artist_tokens: list[str] = []
+        if track.artists:
+            tokens = re.split(
+                r"[,&]+|\s+(?:feat\.?|ft\.?)\s+",
+                track.artists,
+                flags=re.IGNORECASE,
+            )
+            artist_tokens = [t for t in (_normalize_title(t) for t in tokens) if t]
+
+        pool = title_ok
+        if artist_tokens:
+            artist_pool = [
+                e for e in title_ok
+                if any(
+                    tok in _normalize_title(
+                        f"{e.get('title') or ''} {e.get('uploader') or ''}"
+                    )
+                    for tok in artist_tokens
+                )
+            ]
+            pool = artist_pool or title_ok
+
+        unwanted = re.compile(
+            r"\b(speed\s*up|sped\s*up|slowed|nightcore|8d|reverb|remix|"
+            r"karaoke|instrumental|cover|tribute)\b"
+        )
+
+        def rank(entry: dict) -> tuple[int, int, int, int]:
+            hay = _normalize_title(
+                f"{entry.get('title') or ''} {entry.get('uploader') or ''}"
+            )
+            artist_miss = 0 if any(tok in hay for tok in artist_tokens) else 1
+            duration = entry.get("duration")
+            if expected_dur and duration:
+                diff = int(abs(int(duration) - expected_dur))
+            else:
+                diff = 9999
+            # Versões alteradas (speed up, remix, cover…) perdem para o áudio
+            # original mesmo quando a duração parece mais próxima. Usa o título
+            # bruto porque _normalize_title remove o conteúdo entre [colchetes],
+            # que é onde o SoundCloud costuma marcar "[speed up]".
+            raw = f"{entry.get('title') or ''} {entry.get('uploader') or ''}".lower()
+            altered = 1 if unwanted.search(raw) else 0
+            official = 0 if re.search(
+                r"\b(official|audio|topic|lyrics?)\b", hay
+            ) else 1
+            return (artist_miss, altered, diff, official)
+
+        ranked = sorted(pool, key=rank)
+        urls: list[str] = []
+        for entry in ranked:
+            duration = entry.get("duration")
+            if expected_dur and duration:
+                # Tolerância maior que a do YouTube: metadados de catálogos
+                # diferentes divergem com frequência (versão de álbum x single).
+                tolerance = max(DURATION_TOLERANCE_WIDE_S, int(expected_dur * 0.25))
+                if abs(int(duration) - expected_dur) > tolerance:
+                    continue
+            url = entry.get("webpage_url")
+            if url:
+                urls.append(url)
+            if len(urls) >= limit:
+                break
+        if urls:
+            log.debug("candidatos alternativos: %s", ", ".join(urls))
+        return urls
+
     @staticmethod
     def _cookies_look_valid(text: str) -> bool:
         """Confere se o texto parece um cookies.txt Netscape de verdade.
@@ -291,8 +448,13 @@ class DownloadEngine:
                 return True
         return False
 
-    def _download_audio(self, video_url: str, dest_path: str) -> str | None:
-        """Baixa o áudio do vídeo e transcode com ffmpeg.
+    def _download_audio(
+        self, video_url: str, dest_path: str, youtube: bool = True
+    ) -> str | None:
+        """Baixa o áudio da URL e transcode com ffmpeg.
+
+        ``youtube=False`` é usado para SoundCloud/Audius: pula as variantes de
+        player client do YouTube, que não se aplicam a essas fontes.
 
         Retorna o caminho do arquivo gerado (str) ou None em caso de falha.
         Sem ffmpeg (Android) baixa o áudio nativo (m4a/webm/opus) sem converter.
@@ -308,9 +470,9 @@ class DownloadEngine:
             "quiet": True,
             "no_warnings": True,
             "outtmpl": base + ".%(ext)s",
-            "retries": 5,
-            "socket_timeout": 30,
-            "concurrent_fragment_downloads": 4,
+            "retries": 2,
+            "socket_timeout": 15,
+            "concurrent_fragment_downloads": 16,
             "ignoreerrors": True,
             "ignore_no_formats_error": True,
             "logger": _YtdlpLog(),
@@ -324,10 +486,11 @@ class DownloadEngine:
                 "Connection": "keep-alive",
                 "Upgrade-Insecure-Requests": "1",
             },
-            # Reduz throttling
-            "throttled_rate": "100K",
-            "sleep_interval": 1,
-            "max_sleep_interval": 3,
+            # HLS / fragmentos: baixa mais rápido
+            "hls_use_mpegts": True,
+            "hls_prefer_native": False,
+            "fragment_retries": 2,
+            "skip_unavailable_fragments": True,
         }
 
         # Cookies opcionais (arquivo exportado ou conteúdo do cookies.txt).
@@ -388,55 +551,42 @@ class DownloadEngine:
 
         expected = base + "." + fmt
 
-        # Base extractor args - po_token apenas se provider estiver disponível.
-        # NÃO use player_skip/skip: eles removem configs/formatos HLS/DASH e
-        # fazem o yt-dlp responder "No video formats found!" em IPs de datacenter.
-        base_extractor = {"youtube": {}}
-        if pot_available:
-            base_extractor["youtube"]["po_token"] = pot_url
+        if youtube:
+            # Base extractor args - po_token apenas se provider estiver disponível.
+            # NÃO use player_skip/skip: eles removem configs/formatos HLS/DASH e
+            # fazem o yt-dlp responder "No video formats found!" em IPs de datacenter.
+            base_extractor = {"youtube": {}}
+            if pot_available:
+                base_extractor["youtube"]["po_token"] = pot_url
 
-        # Ordem de player clients validada em 2026-11: visionos, ios_producer
-        # e android são os que realmente entregam formatos de áudio sem cookie.
-        # Os demais ficam como fallback (tv/web costumam exigir PO token).
-        player_clients = [
-            ["visionos"],               # Melhor qualidade, sem PO token
-            ["ios_producer"],           # M4A, sem PO token
-            ["android"],                # M4A, sem PO token
-            ["android_vr"],             # Android VR
-            ["tv"],                     # Smart TV
-            ["web_embedded"],           # Embedded
-            ["web_safari"],             # Safari UA
-            ["mweb"],                   # Mobile web
-            ["ios"],                    # iOS
-            ["web"],                    # Web desktop
-            ["tv_simply"],              # TV simplificado
-            ["visionos", "ios_producer"],  # Combos
-            ["android", "android_vr"],
-        ]
+            # Ordem otimizada: apenas os 3 clients que funcionam sem PO token
+            # em IPs de datacenter. Mantemos a ordem de preferência de qualidade.
+            player_clients = [
+                ["visionos"],       # Melhor qualidade (Opus 160k), sem PO token
+                ["ios_producer"],   # M4A 256k, sem PO token
+                ["android"],        # M4A 128k, sem PO token
+            ]
 
-        # Variantes: cada estratégia de player + fallback sem extractor_args.
-        # O fallback sem args fica por último para não gastar tempo no client
-        # padrão (web), que é o mais bloqueado em servidores.
-        variants = []
-        for pc in player_clients:
-            strat = {**base_extractor, "youtube": {**base_extractor["youtube"], "player_client": pc}}
-            variants.append({**opts, "extractor_args": strat})
-        variants.append(opts)
+            # Variantes: apenas os 3 clients essenciais + fallback sem args
+            variants = []
+            for pc in player_clients:
+                strat = {**base_extractor, "youtube": {**base_extractor["youtube"], "player_client": pc}}
+                variants.append({**opts, "extractor_args": strat})
+            variants.append(opts)
 
-        # Geo-bypass: tenta diferentes países com o client tv (sem PO token)
-        for country in ["US", "BR", "DE"]:
-            variants.append({
-                **opts,
-                "extractor_args": {"youtube": {"player_client": ["tv"]}},
-                "geo_bypass": True,
-                "geo_bypass_country": country,
-            })
-
-        # Fallback: qualquer formato de áudio (o postprocessor converte depois)
-        fallback_opts = {**opts}
-        fallback_opts["format"] = "bestaudio/best"
-        fallback_opts["ignore_no_formats_error"] = True
-        variants.append(fallback_opts)
+            # Fallback: qualquer formato de áudio (o postprocessor converte depois)
+            fallback_opts = {**opts}
+            fallback_opts["format"] = "bestaudio/best"
+            fallback_opts["ignore_no_formats_error"] = True
+            variants.append(fallback_opts)
+        else:
+            # SoundCloud/Audius: otimizado para HLS/stream direto
+            opts["format_sort"] = ["acodec:opus", "acodec:m4a", "acodec:aac", "abr", "proto:https"]
+            variants = [opts]
+            fallback_opts = {**opts}
+            fallback_opts["format"] = "bestaudio/best"
+            fallback_opts["ignore_no_formats_error"] = True
+            variants.append(fallback_opts)
 
         def _produced() -> str | None:
             if ffmpeg:
@@ -505,25 +655,48 @@ class DownloadEngine:
                 pass
         cover = cover or default_cover
 
-        query = f"ytsearch5:{track.title} {track.artists} audio"
-        candidates = self._search_candidates(query)
-        if not candidates:
-            return ("fail", "não encontrado no YouTube (bot-block/região?)")
-        videos = self._rank_videos(candidates, track)
-        if not videos:
-            return ("fail", "nenhuma correspondência confiável no YouTube")
-
         produced = None
-        for video in videos:
-            if self.cancelled:
-                return ("fail", "cancelado")
-            self._clean_partial(path)
-            produced = self._download_audio(video, path)
-            if produced:
-                break
-            log.warning("vídeo %s falhou; tentando próximo candidato", video)
+
+        # 1) SoundCloud: maior catálogo de versões completas sem login/cookies.
+        if not self.cancelled:
+            soundcloud = self._search_soundcloud(track)
+            for url in self._rank_alternatives(soundcloud, track):
+                self._clean_partial(path)
+                produced = self._download_audio(url, path, youtube=False)
+                if produced:
+                    log.info("baixada via SoundCloud: %s", url)
+                    break
+                log.warning("SoundCloud falhou para %s; tentando próximo", url)
+
+        # 2) Audius: catálogo descentralizado, stream completo e sem chave.
+        if not produced and not self.cancelled:
+            audius = self._search_audius(track)
+            for url in self._rank_alternatives(audius, track):
+                self._clean_partial(path)
+                produced = self._download_audio(url, path, youtube=False)
+                if produced:
+                    log.info("baixada via Audius: %s", url)
+                    break
+                log.warning("Audius falhou para %s; tentando próximo", url)
+
+        # 3) YouTube: último recurso. Em IPs de datacenter pode responder
+        # "No video formats found!" mesmo com os melhores player clients.
+        if not produced and not self.cancelled:
+            query = f"ytsearch5:{track.title} {track.artists} audio"
+            candidates = self._search_candidates(query)
+            videos = self._rank_videos(candidates, track) if candidates else []
+            for video in videos:
+                if self.cancelled:
+                    return ("fail", "cancelado")
+                self._clean_partial(path)
+                produced = self._download_audio(video, path)
+                if produced:
+                    log.info("baixada via YouTube: %s", video)
+                    break
+                log.warning("vídeo %s falhou; tentando próximo candidato", video)
+
         if not produced:
-            return ("fail", "sem áudio jogável para esta faixa")
+            return ("fail", "sem áudio jogável nas fontes disponíveis")
 
         if os.path.splitext(produced)[1].lower().lstrip(".") in ("mp3", "m4a", "flac"):
             self._write_tags(produced, {
