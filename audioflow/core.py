@@ -465,17 +465,27 @@ class DownloadEngine:
         fmt = self.audio_format
         base, _ = os.path.splitext(dest_path)
 
+        # Preferência de formato: codecs rápidos primeiro (opus/m4a), evita re-encode
+        # quando o formato de saída já existe nativamente.
+        native_fast = fmt in ("opus", "m4a")
+        format_sort = (
+            ["acodec:opus", "acodec:m4a", "acodec:aac", "abr", "proto:https"]
+            if not native_fast else
+            ["acodec:opus", "acodec:m4a", "abr", "proto:https"]
+        )
+
         opts: dict = {
             "format": "bestaudio/best",
             "quiet": True,
             "no_warnings": True,
             "outtmpl": base + ".%(ext)s",
-            "retries": 2,
-            "socket_timeout": 15,
-            "concurrent_fragment_downloads": 16,
+            "retries": 1,
+            "socket_timeout": 10,
+            "concurrent_fragment_downloads": 32,
             "ignoreerrors": True,
             "ignore_no_formats_error": True,
             "logger": _YtdlpLog(),
+            "format_sort": format_sort,
             # Anti-detecção: headers de navegador real
             "http_headers": {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -486,11 +496,13 @@ class DownloadEngine:
                 "Connection": "keep-alive",
                 "Upgrade-Insecure-Requests": "1",
             },
-            # HLS / fragmentos: baixa mais rápido
-            "hls_use_mpegts": True,
-            "hls_prefer_native": False,
-            "fragment_retries": 2,
+            # HLS / fragmentos: máximo paralelismo, sem MPEG-TS overhead
+            "hls_use_mpegts": False,
+            "hls_prefer_native": True,
+            "fragment_retries": 1,
             "skip_unavailable_fragments": True,
+            # Buffer maior para menos syscalls
+            "buffer_size": "16K",
         }
 
         # Cookies opcionais (arquivo exportado ou conteúdo do cookies.txt).
@@ -546,42 +558,105 @@ class DownloadEngine:
             if fmt in ("mp3", "m4a", "opus"):
                 post["preferredquality"] = self.audio_quality
             opts["postprocessors"] = [post]
+            # FFmpeg rápido: threads auto, preset ultrafast, sem estatísticas
+            ffmpeg_args = [
+                "-threads", "0",
+                "-preset", "ultrafast",
+                "-nostats",
+                "-loglevel", "error",
+            ]
             if self.sample_rate != "auto" and fmt in ("mp3", "flac", "wav"):
-                opts["postprocessor_args"] = {"extractaudio": ["-ar", self.sample_rate]}
+                ffmpeg_args += ["-ar", self.sample_rate]
+            opts["postprocessor_args"] = {"extractaudio": ffmpeg_args}
 
         expected = base + "." + fmt
 
         if youtube:
-            # Base extractor args - po_token apenas se provider estiver disponível.
-            # NÃO use player_skip/skip: eles removem configs/formatos HLS/DASH e
-            # fazem o yt-dlp responder "No video formats found!" em IPs de datacenter.
+            # ================================================================
+            # SISTEMA AVANÇADO YOUTUBE ANTI-DETECÇÃO PARA DATACENTER IPs
+            # ================================================================
+            # Estratégia em camadas (da mais leve para a mais pesada):
+            # 1. Clients nativos sem PO token (visionos, ios, android, tv)
+            # 2. Geo-bypass com client tv (US/BR/DE/JP)
+            # 3. PO Token Provider (bgutil) se disponível
+            # 4. Cookies reais do navegador (YTDLP_COOKIES)
+            # 5. Fallback agressivo "bestaudio" sem extractor_args
+            # 6. Player client combos para cobertura máxima
+            # ================================================================
+
             base_extractor = {"youtube": {}}
             if pot_available:
                 base_extractor["youtube"]["po_token"] = pot_url
 
-            # Ordem otimizada: apenas os 3 clients que funcionam sem PO token
-            # em IPs de datacenter. Mantemos a ordem de preferência de qualidade.
+            # Player clients que FUNCIONAM sem PO token em datacenter (validado 2026)
+            # Ordem = qualidade decrescente + probabilidade de sucesso
             player_clients = [
-                ["visionos"],       # Melhor qualidade (Opus 160k), sem PO token
-                ["ios_producer"],   # M4A 256k, sem PO token
-                ["android"],        # M4A 128k, sem PO token
+                # Tier 1: Best quality, no PO token needed
+                ["visionos"],              # Opus ~160kbps, HLS, melhor qualidade
+                ["ios_producer"],          # M4A 256kbps, HLS, qualidade premium
+                ["android"],               # M4A 128kbps, HLS, muito confiável
+                ["android_vr"],            # variante Android VR
+                ["ios"],                   # iOS padrão
+                # Tier 2: TV clients (sem PO token, qualidade boa)
+                ["tv"],                    # Smart TV, HLS, sem PO token
+                ["tv_simply"],             # TV simplificado
+                ["web_embedded"],          # Embedded player
+                # Tier 3: Web/mobile (podem precisar PO token)
+                ["web_safari"],            # Safari UA
+                ["mweb"],                  # Mobile web
+                ["web"],                   # Web desktop (último recurso)
+                # Tier 4: Combos para redundância
+                ["visionos", "ios_producer"],
+                ["android", "android_vr"],
+                ["tv", "web_embedded"],
             ]
 
-            # Variantes: apenas os 3 clients essenciais + fallback sem args
+            # Países para geo-bypass (TV client costuma liberar mais regiões)
+            geo_countries = ["US", "BR", "DE", "JP", "FR", "CA", "AU"]
+
             variants = []
+
+            # ---- CAMADA 1: Clients nativos sem geo-bypass (mais rápido) ----
             for pc in player_clients:
                 strat = {**base_extractor, "youtube": {**base_extractor["youtube"], "player_client": pc}}
-                variants.append({**opts, "extractor_args": strat})
+                v = {**opts, "extractor_args": strat}
+                # Para clients móveis/TV, desabilita throttling nativo
+                if any(c in str(pc).lower() for c in ["android", "ios", "tv", "visionos"]):
+                    v["throttled_rate"] = None
+                    v["sleep_interval"] = 0
+                    v["max_sleep_interval"] = 0
+                variants.append(v)
+
+            # ---- CAMADA 2: Geo-bypass com client tv (desbloqueia regiões) ----
+            for country in geo_countries:
+                variants.append({
+                    **opts,
+                    "extractor_args": {"youtube": {"player_client": ["tv"]}},
+                    "geo_bypass": True,
+                    "geo_bypass_country": country,
+                    "throttled_rate": None,
+                    "sleep_interval": 0,
+                    "max_sleep_interval": 0,
+                })
+
+            # ---- CAMADA 3: Com PO Token se provider rodando ----
+            if pot_available:
+                for pc in [["visionos"], ["ios_producer"], ["android"], ["tv"]]:
+                    strat = {**base_extractor, "youtube": {**base_extractor["youtube"], "player_client": pc}}
+                    variants.append({**opts, "extractor_args": strat})
+
+            # ---- CAMADA 4: Fallback sem extractor_args (yt-dlp decide) ----
             variants.append(opts)
 
-            # Fallback: qualquer formato de áudio (o postprocessor converte depois)
+            # ---- CAMADA 5: Fallback agressivo - qualquer formato ----
             fallback_opts = {**opts}
             fallback_opts["format"] = "bestaudio/best"
             fallback_opts["ignore_no_formats_error"] = True
+            fallback_opts["format_sort"] = ["acodec:opus", "acodec:m4a", "acodec:aac", "abr"]
             variants.append(fallback_opts)
+
         else:
-            # SoundCloud/Audius: otimizado para HLS/stream direto
-            opts["format_sort"] = ["acodec:opus", "acodec:m4a", "acodec:aac", "abr", "proto:https"]
+            # SoundCloud/Audius: já usa format_sort do opts base
             variants = [opts]
             fallback_opts = {**opts}
             fallback_opts["format"] = "bestaudio/best"
