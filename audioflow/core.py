@@ -732,7 +732,7 @@ class DownloadEngine:
 
         produced = None
 
-        # 1) SoundCloud: maior catálogo de versões completas sem login/cookies.
+        # 1) SoundCloud: fonte primária (HLS, sem login, ~11s).
         if not self.cancelled:
             soundcloud = self._search_soundcloud(track)
             for url in self._rank_alternatives(soundcloud, track):
@@ -743,7 +743,7 @@ class DownloadEngine:
                     break
                 log.warning("SoundCloud falhou para %s; tentando próximo", url)
 
-        # 2) Audius: catálogo descentralizado, stream completo e sem chave.
+        # 2) Audius: fallback 1 (stream direto, sem chave, ~11s).
         if not produced and not self.cancelled:
             audius = self._search_audius(track)
             for url in self._rank_alternatives(audius, track):
@@ -754,8 +754,7 @@ class DownloadEngine:
                     break
                 log.warning("Audius falhou para %s; tentando próximo", url)
 
-        # 3) YouTube: último recurso. Em IPs de datacenter pode responder
-        # "No video formats found!" mesmo com os melhores player clients.
+        # 3) YouTube: fallback robusto (catálogo total, anti-detect 5 camadas).
         if not produced and not self.cancelled:
             query = f"ytsearch5:{track.title} {track.artists} audio"
             candidates = self._search_candidates(query)
