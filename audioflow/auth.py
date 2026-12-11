@@ -78,6 +78,15 @@ OTP_DEBUG = os.environ.get("AUDIOFLOW_OTP_DEBUG", "0").strip() == "1"
 # --- login admin fixo (sem e-mail/OTP) -------------------------------------
 # Serve para acesso emergencial quando o envio de e-mail está indisponível.
 # Troque a senha em produção: AUDIOFLOW_ADMIN_PASSWORD.
+#
+# CONFIGURAÇÃO (via variáveis de ambiente):
+#   AUDIOFLOW_ADMIN_USER        Usuario admin (default: "vaca")
+#   AUDIOFLOW_ADMIN_EMAIL       E-mail admin (default: "vaca@audioflow.local")
+#   AUDIOFLOW_ADMIN_PASSWORD    Senha admin (default: "123" - ALTERE EM PROD!)
+#   AUDIOFLOW_ADMIN_BYPASS_OTP  "1" = admin entra sem OTP (default), "0" = exige OTP
+#
+# O admin loga com: usuario="vaca" OU email="vaca@audioflow.local" + senha="123"
+# Se AUDIOFLOW_ADMIN_BYPASS_OTP=0, o admin também recebe código por e-mail.
 ADMIN_USER = os.environ.get("AUDIOFLOW_ADMIN_USER", "vaca").strip().lower()
 ADMIN_EMAIL = os.environ.get("AUDIOFLOW_ADMIN_EMAIL", "vaca@audioflow.local").strip().lower()
 ADMIN_PASSWORD = os.environ.get("AUDIOFLOW_ADMIN_PASSWORD", "123")

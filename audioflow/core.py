@@ -505,35 +505,49 @@ class DownloadEngine:
             "buffer_size": "16K",
         }
 
-        # Cookies opcionais (arquivo exportado ou conteúdo do cookies.txt).
-        # Ajuda quando o YouTube exige login em IPs de datacenter.
+        # ================================================================
+        # DETECÇÃO AUTOMÁTICA DE RECURSOS ANTI-DETECÇÃO YOUTUBE
+        # ================================================================
+        # O sistema detecta o que está disponível e monta a estratégia ideal:
+        # 1. Cookies válidos (YTDLP_COOKIES) → prioridade MÁXIMA
+        # 2. PO Token Provider (bgutil) → prioridade ALTA
+        # 3. Player clients otimizados sem PO token → prioridade MÉDIA
+        # 4. Geo-bypass → prioridade BAIXA
+        # 5. Fallback agressivo → último recurso
+        # ================================================================
+
+        # --- Cookies do navegador (exportados via extensão Get cookies.txt LOCALLY) ---
         cookies_file = os.environ.get("YTDLP_COOKIES_FILE")
         if not (cookies_file and os.path.exists(cookies_file)):
             cookies_file = None
         cookies_text = os.environ.get("YTDLP_COOKIES")
+        has_valid_cookies = False
         if cookies_text:
             import tempfile
-
             if self._cookies_look_valid(cookies_text):
                 with tempfile.NamedTemporaryFile(
                     mode="w", suffix=".txt", delete=False, encoding="utf-8"
                 ) as cf:
                     cf.write(cookies_text)
                     cookies_file = cf.name
+                has_valid_cookies = True
+                log.info("YouTube: cookies válidos detectados → modo autenticado")
             else:
-                log.warning("YTDLP_COOKIES inválido (placeholder?); ignorando cookies")
-        if cookies_file:
+                log.warning("YTDLP_COOKIES inválido (placeholder?); ignorando")
+        elif cookies_file and os.path.exists(cookies_file):
             try:
                 with open(cookies_file, encoding="utf-8", errors="ignore") as fh:
-                    valid_file = self._cookies_look_valid(fh.read())
+                    if self._cookies_look_valid(fh.read()):
+                        has_valid_cookies = True
+                        log.info("YouTube: cookies de arquivo válidos → modo autenticado")
             except OSError:
-                valid_file = False
-            if valid_file:
-                opts["cookiefile"] = cookies_file
-            else:
-                log.warning("arquivo de cookies inválido (%s); ignorando", cookies_file)
+                pass
+        if cookies_file and has_valid_cookies:
+            opts["cookiefile"] = cookies_file
+        elif cookies_file:
+            log.warning("arquivo de cookies inválido (%s); ignorando", cookies_file)
 
-        # PO Token Provider (bgutil) — opcional, só usa se estiver rodando
+        # --- PO Token Provider (bgutil / youtube-po-token-generator) ---
         pot_host = os.environ.get("POT_PROVIDER_HOST", "127.0.0.1")
         pot_port = os.environ.get("POT_PROVIDER_PORT", "4416")
         pot_url = f"http://{pot_host}:{pot_port}"
@@ -542,8 +556,17 @@ class DownloadEngine:
             import urllib.request
             urllib.request.urlopen(f"{pot_url}/health", timeout=2)
             pot_available = True
+            log.info("YouTube: PO Token Provider disponível em %s", pot_url)
         except Exception:
             pass
+
+        # ================================================================
+        # ESTRATÉGIA INTELIGENTE BASEADA NO QUE ESTÁ DISPONÍVEL
+        # ================================================================
+        # Se tem cookies: usa TODOS os player clients (incluindo web/mweb)
+        # Se tem PO token: usa visionos/ios_producer/android/tv com po_token
+        # Se não tem nada: usa APENAS clients que funcionam SEM PO token em datacenter
+        # ================================================================
 
         try:
             import certifi
@@ -573,82 +596,118 @@ class DownloadEngine:
 
         if youtube:
             # ================================================================
-            # SISTEMA AVANÇADO YOUTUBE ANTI-DETECÇÃO PARA DATACENTER IPs
+            # ESTRATÉGIA INTELIGENTE YOUTUBE - ADAPTA-SE AO QUE TEM
             # ================================================================
-            # Estratégia em camadas (da mais leve para a mais pesada):
-            # 1. Clients nativos sem PO token (visionos, ios, android, tv)
-            # 2. Geo-bypass com client tv (US/BR/DE/JP)
-            # 3. PO Token Provider (bgutil) se disponível
-            # 4. Cookies reais do navegador (YTDLP_COOKIES)
-            # 5. Fallback agressivo "bestaudio" sem extractor_args
-            # 6. Player client combos para cobertura máxima
+            # Prioridade:
+            # 1. COOKIES VÁLIDOS → todos os clients (web, mweb, tv, mobile)
+            # 2. PO TOKEN → visionos, ios_producer, android, tv com po_token
+            # 3. SEM NADA → APENAS clients que funcionam SEM PO token em datacenter
             # ================================================================
 
             base_extractor = {"youtube": {}}
             if pot_available:
                 base_extractor["youtube"]["po_token"] = pot_url
 
-            # Player clients que FUNCIONAM sem PO token em datacenter (validado 2026)
-            # Ordem = qualidade decrescente + probabilidade de sucesso
-            player_clients = [
-                # Tier 1: Best quality, no PO token needed
-                ["visionos"],              # Opus ~160kbps, HLS, melhor qualidade
-                ["ios_producer"],          # M4A 256kbps, HLS, qualidade premium
-                ["android"],               # M4A 128kbps, HLS, muito confiável
-                ["android_vr"],            # variante Android VR
-                ["ios"],                   # iOS padrão
-                # Tier 2: TV clients (sem PO token, qualidade boa)
-                ["tv"],                    # Smart TV, HLS, sem PO token
-                ["tv_simply"],             # TV simplificado
-                ["web_embedded"],          # Embedded player
-                # Tier 3: Web/mobile (podem precisar PO token)
-                ["web_safari"],            # Safari UA
-                ["mweb"],                  # Mobile web
-                ["web"],                   # Web desktop (último recurso)
-                # Tier 4: Combos para redundância
-                ["visionos", "ios_producer"],
-                ["android", "android_vr"],
-                ["tv", "web_embedded"],
-            ]
-
-            # Países para geo-bypass (TV client costuma liberar mais regiões)
-            geo_countries = ["US", "BR", "DE", "JP", "FR", "CA", "AU"]
-
             variants = []
 
-            # ---- CAMADA 1: Clients nativos sem geo-bypass (mais rápido) ----
-            for pc in player_clients:
-                strat = {**base_extractor, "youtube": {**base_extractor["youtube"], "player_client": pc}}
-                v = {**opts, "extractor_args": strat}
-                # Para clients móveis/TV, desabilita throttling nativo
-                if any(c in str(pc).lower() for c in ["android", "ios", "tv", "visionos"]):
+            # ---- TIER 1: COOKIES VÁLIDOS → usa TUDO (web, mweb, tv, mobile) ----
+            if has_valid_cookies:
+                log.info("YouTube: MODO COOKIES - todos os player clients disponíveis")
+                # Com cookies, TODOS os clients funcionam. Prioriza qualidade.
+                cookie_clients = [
+                    ["visionos"],              # Opus 160k
+                    ["ios_producer"],          # M4A 256k
+                    ["android"],               # M4A 128k
+                    ["tv"],                    # Smart TV
+                    ["web_embedded"],          # Embedded
+                    ["web_safari"],            # Safari UA
+                    ["mweb"],                  # Mobile web
+                    ["web"],                   # Web desktop
+                    ["visionos", "ios_producer"],
+                    ["android", "android_vr"],
+                ]
+                for pc in cookie_clients:
+                    strat = {**base_extractor, "youtube": {**base_extractor["youtube"], "player_client": pc}}
+                    v = {**opts, "extractor_args": strat}
                     v["throttled_rate"] = None
                     v["sleep_interval"] = 0
                     v["max_sleep_interval"] = 0
-                variants.append(v)
+                    variants.append(v)
 
-            # ---- CAMADA 2: Geo-bypass com client tv (desbloqueia regiões) ----
-            for country in geo_countries:
-                variants.append({
-                    **opts,
-                    "extractor_args": {"youtube": {"player_client": ["tv"]}},
-                    "geo_bypass": True,
-                    "geo_bypass_country": country,
-                    "throttled_rate": None,
-                    "sleep_interval": 0,
-                    "max_sleep_interval": 0,
-                })
+                # Geo-bypass extra com cookies (desbloqueia regiões restritas)
+                for country in ["US", "BR", "DE", "JP"]:
+                    variants.append({
+                        **opts,
+                        "extractor_args": {"youtube": {"player_client": ["tv"]}},
+                        "geo_bypass": True,
+                        "geo_bypass_country": country,
+                        "throttled_rate": None,
+                        "sleep_interval": 0,
+                        "max_sleep_interval": 0,
+                    })
 
-            # ---- CAMADA 3: Com PO Token se provider rodando ----
-            if pot_available:
-                for pc in [["visionos"], ["ios_producer"], ["android"], ["tv"]]:
+            # ---- TIER 2: PO TOKEN → visionos, ios_producer, android, tv ----
+            elif pot_available:
+                log.info("YouTube: MODO PO TOKEN - clients premium com token")
+                po_clients = [
+                    ["visionos"],
+                    ["ios_producer"],
+                    ["android"],
+                    ["tv"],
+                ]
+                for pc in po_clients:
                     strat = {**base_extractor, "youtube": {**base_extractor["youtube"], "player_client": pc}}
-                    variants.append({**opts, "extractor_args": strat})
+                    v = {**opts, "extractor_args": strat}
+                    v["throttled_rate"] = None
+                    v["sleep_interval"] = 0
+                    v["max_sleep_interval"] = 0
+                    variants.append(v)
 
-            # ---- CAMADA 4: Fallback sem extractor_args (yt-dlp decide) ----
-            variants.append(opts)
+                # Geo-bypass com PO token
+                for country in ["US", "BR", "DE", "JP"]:
+                    variants.append({
+                        **opts,
+                        "extractor_args": {"youtube": {"player_client": ["tv"]}},
+                        "geo_bypass": True,
+                        "geo_bypass_country": country,
+                        "throttled_rate": None,
+                        "sleep_interval": 0,
+                        "max_sleep_interval": 0,
+                    })
 
-            # ---- CAMADA 5: Fallback agressivo - qualquer formato ----
+            # ---- TIER 3: SEM NADA → APENAS clients SEM PO token (validado 2026) ----
+            else:
+                log.info("YouTube: MODO SEM AUTENTICAÇÃO - apenas clients nativos datacenter")
+                # APENAS estes 3 funcionam sem PO token em IP de datacenter
+                native_clients = [
+                    ["visionos"],       # Opus ~160kbps, HLS, MELHOR
+                    ["ios_producer"],   # M4A 256k, HLS
+                    ["android"],        # M4A 128k, HLS
+                ]
+                for pc in native_clients:
+                    strat = {**base_extractor, "youtube": {**base_extractor["youtube"], "player_client": pc}}
+                    v = {**opts, "extractor_args": strat}
+                    v["throttled_rate"] = None
+                    v["sleep_interval"] = 0
+                    v["max_sleep_interval"] = 0
+                    variants.append(v)
+
+                # Geo-bypass MÍNIMO (apenas TV client, sem throttling)
+                for country in ["US", "BR", "DE"]:
+                    variants.append({
+                        **opts,
+                        "extractor_args": {"youtube": {"player_client": ["tv"]}},
+                        "geo_bypass": True,
+                        "geo_bypass_country": country,
+                        "throttled_rate": None,
+                        "sleep_interval": 0,
+                        "max_sleep_interval": 0,
+                    })
+
+            # ---- FALLBACK COMUM: yt-dlp decide + agressivo ----
+            # Sempre por último, para não gastar tempo se já funcionou
+            variants.append(opts)  # yt-dlp default
+
             fallback_opts = {**opts}
             fallback_opts["format"] = "bestaudio/best"
             fallback_opts["ignore_no_formats_error"] = True
@@ -732,29 +791,15 @@ class DownloadEngine:
 
         produced = None
 
-        # 1) SoundCloud: fonte primária (HLS, sem login, ~11s).
-        if not self.cancelled:
-            soundcloud = self._search_soundcloud(track)
-            for url in self._rank_alternatives(soundcloud, track):
-                self._clean_partial(path)
-                produced = self._download_audio(url, path, youtube=False)
-                if produced:
-                    log.info("baixada via SoundCloud: %s", url)
-                    break
-                log.warning("SoundCloud falhou para %s; tentando próximo", url)
+        # ================================================================
+        # FONTES DE ÁUDIO - ORDEM: YouTube → Audius
+        # ================================================================
+        # SoundCloud REMOVIDO (instável). Ordem:
+        # 1. YouTube (catálogo total, anti-detect inteligente)
+        # 2. Audius (stream direto, sem chave, catálogo descentralizado)
+        # ================================================================
 
-        # 2) Audius: fallback 1 (stream direto, sem chave, ~11s).
-        if not produced and not self.cancelled:
-            audius = self._search_audius(track)
-            for url in self._rank_alternatives(audius, track):
-                self._clean_partial(path)
-                produced = self._download_audio(url, path, youtube=False)
-                if produced:
-                    log.info("baixada via Audius: %s", url)
-                    break
-                log.warning("Audius falhou para %s; tentando próximo", url)
-
-        # 3) YouTube: fallback robusto (catálogo total, anti-detect 5 camadas).
+        # --- 1) YouTube: fonte principal (anti-detect inteligente) ---
         if not produced and not self.cancelled:
             query = f"ytsearch5:{track.title} {track.artists} audio"
             candidates = self._search_candidates(query)
@@ -768,6 +813,18 @@ class DownloadEngine:
                     log.info("baixada via YouTube: %s", video)
                     break
                 log.warning("vídeo %s falhou; tentando próximo candidato", video)
+
+        # --- 2) Audius: fallback (stream direto, sem chave, catálogo descentralizado) ---
+        # DESATIVE se quiser só YouTube: comente este bloco
+        if not produced and not self.cancelled:
+            audius = self._search_audius(track)
+            for url in self._rank_alternatives(audius, track):
+                self._clean_partial(path)
+                produced = self._download_audio(url, path, youtube=False)
+                if produced:
+                    log.info("baixada via Audius: %s", url)
+                    break
+                log.warning("Audius falhou para %s; tentando próximo", url)
 
         if not produced:
             return ("fail", "sem áudio jogável nas fontes disponíveis")
