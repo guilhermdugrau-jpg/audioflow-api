@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import unicodedata
 from collections.abc import Callable
@@ -56,16 +57,27 @@ class _YtdlpLog:
 
     def __init__(self) -> None:
         self.last_error: str | None = None
+        self.last_warning: str | None = None
+
+    # Palavras-chave que ajudam a diagnosticar YouTube (PO token, SABR, 429...).
+    _DIAG_KEYS = ("[pot", "[jsc", "sabr", "429", "login_required", "visitor data", "challenge")
 
     def debug(self, msg):  # noqa: ANN001
-        log.debug("yt-dlp: %s", msg)
+        low = msg.lower()
+        if any(k in low for k in self._DIAG_KEYS):
+            log.info("yt-dlp: %s", msg)
+        else:
+            log.debug("yt-dlp: %s", msg)
 
     info = debug
-    warning = debug
+
+    def warning(self, msg):  # noqa: ANN001
+        self.last_warning = msg
+        log.warning("yt-dlp: %s", msg)
 
     def error(self, msg):  # noqa: ANN001
         self.last_error = msg
-        log.debug("yt-dlp error: %s", msg)
+        log.warning("yt-dlp error: %s", msg)
 
 
 class Callbacks:
@@ -503,6 +515,9 @@ class DownloadEngine:
             "skip_unavailable_fragments": True,
             # Buffer maior para menos syscalls
             "buffer_size": "16K",
+            # EJS: solver de JavaScript oficial do yt-dlp (baixa 1x do GitHub e cacheia).
+            # Sem ele, o cliente web só recebe formatos SABR (sem URL para baixar).
+            "remote_components": ["ejs:github"],
         }
 
         # ================================================================
@@ -547,18 +562,35 @@ class DownloadEngine:
         elif cookies_file:
             log.warning("arquivo de cookies inválido (%s); ignorando", cookies_file)
 
-        # --- PO Token Provider (bgutil / youtube-po-token-generator) ---
+        # --- PO Token Provider (bgutil) ---
+        # O provider HTTP escuta em 127.0.0.1:4416 e expõe /ping.
+        # O plugin bgutil-ytdlp-pot-provider (instalado no venv) conversa com ele.
         pot_host = os.environ.get("POT_PROVIDER_HOST", "127.0.0.1")
         pot_port = os.environ.get("POT_PROVIDER_PORT", "4416")
         pot_url = f"http://{pot_host}:{pot_port}"
         pot_available = False
         try:
             import urllib.request
-            urllib.request.urlopen(f"{pot_url}/health", timeout=2)
-            pot_available = True
-            log.info("YouTube: PO Token Provider disponível em %s", pot_url)
+            with urllib.request.urlopen(f"{pot_url}/ping", timeout=2) as resp:
+                if resp.status == 200:
+                    pot_available = True
+                    log.info("YouTube: PO Token Provider disponível em %s", pot_url)
         except Exception:
-            pass
+            pot_available = False
+
+        # O plugin precisa estar instalado no mesmo ambiente do yt-dlp.
+        pot_plugin = False
+        try:
+            import importlib.metadata as _md
+            _md.version("bgutil-ytdlp-pot-provider")
+            pot_plugin = True
+        except Exception:
+            pot_plugin = False
+        pot_ready = pot_available and pot_plugin
+        if pot_available and not pot_plugin:
+            log.warning("YouTube: provider no ar, mas plugin bgutil NÃO instalado no venv")
+        if pot_plugin and not pot_available:
+            log.info("YouTube: plugin bgutil instalado, mas provider não respondeu em %s", pot_url)
 
         # ================================================================
         # ESTRATÉGIA INTELIGENTE BASEADA NO QUE ESTÁ DISPONÍVEL
@@ -604,10 +636,14 @@ class DownloadEngine:
             # 3. SEM NADA → APENAS clients que funcionam SEM PO token em datacenter
             # ================================================================
 
-            base_extractor = {"youtube": {}}
-            if pot_available:
-                base_extractor["youtube"]["po_token"] = pot_url
+            # Garante que o solver EJS use o Deno do sistema (mesmo do CLI).
+            deno_path = shutil.which("deno") or "/usr/local/bin/deno"
+            if os.path.exists(deno_path):
+                opts["js_runtimes"] = {"deno": {"path": deno_path}}
+                log.info("YouTube: usando Deno em %s para o solver EJS", deno_path)
 
+            # O BS: NÃO se passa URL em "po_token" — quem busca o token é o plugin.
+            base_extractor = {"youtube": {}}
             variants = []
 
             # ---- TIER 1: COOKIES VÁLIDOS → usa TUDO (web, mweb, tv, mobile) ----
@@ -646,17 +682,21 @@ class DownloadEngine:
                         "max_sleep_interval": 0,
                     })
 
-            # ---- TIER 2: PO TOKEN → visionos, ios_producer, android, tv ----
-            elif pot_available:
-                log.info("YouTube: MODO PO TOKEN - clients premium com token")
+            # ---- TIER 2: PO TOKEN → clients WebPO (web/mweb/tv) + fetch_pot=always ----
+            elif pot_ready:
+                log.info("YouTube: MODO PO TOKEN - clients WebPO + fetch_pot=always")
+                # Só clients WebPO usam o token do bgutil (visionos/ios/android NÃO usam).
+                # web/mweb são os que passam no bot check com player token + EJS.
                 po_clients = [
-                    ["visionos"],
-                    ["ios_producer"],
-                    ["android"],
-                    ["tv"],
+                    ["web"],
+                    ["mweb"],
+                    ["web", "mweb"],
                 ]
                 for pc in po_clients:
-                    strat = {**base_extractor, "youtube": {**base_extractor["youtube"], "player_client": pc}}
+                    strat = {"youtube": {
+                        "player_client": pc,
+                        "fetch_pot": ["always"],
+                    }}
                     v = {**opts, "extractor_args": strat}
                     v["throttled_rate"] = None
                     v["sleep_interval"] = 0
@@ -667,7 +707,10 @@ class DownloadEngine:
                 for country in ["US", "BR", "DE", "JP"]:
                     variants.append({
                         **opts,
-                        "extractor_args": {"youtube": {"player_client": ["tv"]}},
+                        "extractor_args": {"youtube": {
+                            "player_client": ["tv"],
+                            "fetch_pot": ["always"],
+                        }},
                         "geo_bypass": True,
                         "geo_bypass_country": country,
                         "throttled_rate": None,
@@ -713,6 +756,10 @@ class DownloadEngine:
             fallback_opts["ignore_no_formats_error"] = True
             fallback_opts["format_sort"] = ["acodec:opus", "acodec:m4a", "acodec:aac", "abr"]
             variants.append(fallback_opts)
+            log.warning(
+                "YouTube: %d variantes (pot=%s cookies=%s)",
+                len(variants), pot_ready, has_valid_cookies,
+            )
 
         else:
             # SoundCloud/Audius: já usa format_sort do opts base
@@ -742,7 +789,8 @@ class DownloadEngine:
                 if produced:
                     return produced
                 reason = (ytlog.last_error or "sem erro relatado pelo yt-dlp").strip()
-                log.warning("tentativa %d sem arquivo para %s: %s", i, video_url, reason[:200])
+                extra = f" | warn: {ytlog.last_warning.strip()[:160]}" if ytlog.last_warning else ""
+                log.warning("tentativa %d sem arquivo para %s: %s%s", i, video_url, reason[:200], extra)
         except Exception as exc:
             log.warning("download falhou para %s: %s", video_url, str(exc)[:200])
         return None

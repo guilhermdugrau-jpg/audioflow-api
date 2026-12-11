@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -56,6 +57,7 @@ from audioflow.watermark import (
     render_voice_preview,
 )
 from audioflow import search_api
+from audioflow.utils import setup_logging
 from audioflow.auth import (
     AuthError,
     DB_PATH,
@@ -115,11 +117,84 @@ def _allow_search(ip: str) -> bool:
         return True
 
 
+# ============================================================
+# PO Token Provider (bgutil) - supervisor
+# ============================================================
+# O sandbox pode encerrar processos soltos do bootstrap. Por isso o provider
+# (Deno) é mantido vivo pelo próprio processo da API, com watchdog.
+POT_PROVIDER_DIR = Path("/root/bgutil-provider/server")
+POT_PROVIDER_PORT = int(os.environ.get("POT_PROVIDER_PORT", "4416"))
+
+
+def _pot_ping(timeout: float = 1.5) -> bool:
+    try:
+        import urllib.request
+
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{POT_PROVIDER_PORT}/ping", timeout=timeout
+        ) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _pot_start() -> bool:
+    if _pot_ping():
+        return True
+    deno = shutil.which("deno") or "/usr/local/bin/deno"
+    entry = POT_PROVIDER_DIR / "src" / "main.ts"
+    modules = POT_PROVIDER_DIR / "node_modules"
+    if not (Path(deno).exists() and entry.exists() and modules.is_dir()):
+        return False
+    env = os.environ.copy()
+    env.setdefault("DENO_DIR", "/root/.cache/deno")
+    env["DENO_NO_PROMPT"] = "1"
+    env["DENO_NO_UPDATE_CHECK"] = "1"
+    try:
+        logf = open("/root/bgutil.log", "ab", buffering=0)
+        subprocess.Popen(
+            [
+                deno,
+                "run",
+                "--allow-env",
+                "--allow-net",
+                "--allow-ffi=.",
+                "--allow-read=.",
+                "../src/main.ts",
+                "--port",
+                str(POT_PROVIDER_PORT),
+            ],
+            cwd=str(modules),
+            stdin=subprocess.DEVNULL,
+            stdout=logf,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+        log.info("POT provider iniciado (porta %s)", POT_PROVIDER_PORT)
+        return True
+    except Exception:
+        log.exception("falha ao iniciar POT provider")
+        return False
+
+
+def _pot_supervisor() -> None:
+    while True:
+        try:
+            if not _pot_ping():
+                _pot_start()
+        except Exception:
+            pass
+        time.sleep(15)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     DATA_ROOT.mkdir(parents=True, exist_ok=True)
+    setup_logging()
     init_db()
     manager.start_cleanup()
+    threading.Thread(target=_pot_supervisor, name="pot-provider", daemon=True).start()
     log.info("AudioFlow API pronta (data=%s, db=%s)", DATA_ROOT, DB_PATH)
     yield
 
